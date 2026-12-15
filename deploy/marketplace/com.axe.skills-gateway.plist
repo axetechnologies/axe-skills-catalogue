@@ -5,7 +5,7 @@
   <key>ProgramArguments</key><array><string>/opt/homebrew/bin/python3</string><string>-m</string><string>hub.gateway</string></array>
   <key>WorkingDirectory</key><string>/Users/jl2/.axe/services/axe-skills-catalogue</string>
   <key>EnvironmentVariables</key><dict>
-    <key>AXE_MKT_VERIFY_URL</key><string>http://192.168.1.43:8011/operator/verify</string>
+    <key>AXE_MKT_VERIFY_URL</key><string>https://gate.authgate.cloud/operator/verify</string>
     <key>AXE_MKT_LEGACY_BETA</key><string>0</string>
     <key>AXE_MKT_PORT</key><string>8743</string>
     <key>AXE_MKT_WRITE_DB</key><string>/Users/jl2/.axe/hub/hub-user.db</string>
