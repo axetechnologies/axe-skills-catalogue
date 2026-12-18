@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+// progress-live <plan.json>
+// A progress board for any long run: each step reads a log or file and turns into a bar. The board is written as a
+// local page (opened in the browser) and, rendered by headless Chromium, streamed as frames to ~/.axe/livejob, so
+// axe.onl/jobs/live/ shows exactly the same picture. Archives the run when every step is finished.
+// Needs Playwright with its bundled Chromium: set PLAYWRIGHT_MODULE to a node_modules/playwright path if it is not
+// resolvable from here. Plan format: progress-example.json beside this file.
+const fs = require('fs'), path = require('path'), os = require('os'), { execFileSync, spawn } = require('child_process');
+let pw = null; try { pw = require(process.env.PLAYWRIGHT_MODULE || 'playwright'); } catch { console.error('progress-live: Playwright not found (set PLAYWRIGHT_MODULE); writing the local page only, no frames'); }
+
+const plan = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const home = os.homedir(), expand = (p) => p.replace(/^~/, home);
+const LIVE = expand(plan.livejob_dir || process.env.LIVEJOB_DIR || '~/.axe/livejob');
+const OUT = expand(plan.page_dir || path.join(os.tmpdir(), `progress-${plan.id}`));
+const EVERY = (plan.every_s || 5) * 1000;
+const id = `${plan.id}-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}`;
+const ansi = /\x1b\[[0-9;]*m/g;
+
+const read = (p) => { try { return fs.readFileSync(expand(p), 'utf8').replace(ansi, ''); } catch { return ''; } };
+const after = (text, marker) => (marker && text.includes(marker) ? text.slice(text.lastIndexOf(marker)) : marker ? '' : text);
+const count = (text, re) => (re ? (text.match(new RegExp(re, 'gm')) || []).length : 0);
+const first = (text, re) => { const m = re && text.match(new RegExp(re, 'm')); return m ? (m[1] ?? m[0]) : null; };
+
+// A step: {name, log, after?, count?, total?, fail?, done?, failed?, note?, weight?}
+//   count/fail: regexes counted in the log (progress = count/total); done/failed: regexes that end the step;
+//   note: a template with {n} {total} {failed} {match} (done's first capture group); default {n}/{total}, or the
+//   log's last line when there is no total.
+function stepState(s) {
+  const text = after(read(s.log), s.after);
+  const n = count(text, s.count), bad = count(text, s.fail);
+  const done = s.done ? new RegExp(s.done, 'm').test(text) : false;
+  const failed = s.failed ? new RegExp(s.failed, 'm').test(text) : false;
+  const pct = done || failed ? 100 : s.total ? Math.min(99, Math.round(((n + bad) / s.total) * 100)) : text ? 10 : 0;
+  const lastLine = text.trim().split('\n').pop().slice(0, 120);
+  const note = (s.note || (s.total ? '{n}/{total}' : lastLine)).replace('{n}', n).replace('{total}', s.total || '')
+    .replace('{failed}', bad).replace('{match}', first(text, s.done) || '');
+  return { name: s.name, pct, state: failed ? 'failed' : done ? 'done' : text ? 'active' : 'pending', note: text ? note : 'waiting' };
+}
+
+function latestFrame() {
+  const files = (plan.frames || []).flatMap((g) => {
+    const dir = path.dirname(expand(g)), re = new RegExp('^' + path.basename(g).replace(/\./g, '\\.').replace(/\*/g, '.*') + '$');
+    try { return fs.readdirSync(dir).filter((f) => re.test(f)).map((f) => path.join(dir, f)); } catch { return []; }
+  });
+  return files.sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs).pop() || null;
+}
+
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function page(steps, total, frame) {
+  const rows = steps.map((s) => `<div class=row><div>${esc(s.name)}</div><div class=bar><i style="width:${s.pct}%" class="${s.state}"></i></div><div class=pct>${s.pct}%</div><div class=note>${esc(s.note)}</div></div>`).join('');
+  const pic = frame ? `<img src="latest${path.extname(frame)}?${Date.now()}"><div class=cap>Latest frame: ${esc(path.basename(frame))}</div>` : '<div class=cap>No frames yet</div>';
+  return `<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=${EVERY / 1000}><title>${total}% ${esc(plan.title)}</title>
+<style>body{font:15px system-ui;margin:28px;background:#111;color:#eee;width:1180px}h1{font-size:22px;margin:0 0 4px}.sub{color:#999;margin-bottom:20px}
+.row{display:grid;grid-template-columns:260px 1fr 50px 330px;gap:14px;align-items:center;margin:10px 0}.bar{height:14px;background:#2a2a2a;border-radius:7px;overflow:hidden}
+.bar i{display:block;height:100%;background:#f0a020}.bar i.done{background:#3fb950}.bar i.failed{background:#e5534b}.pct{text-align:right;color:#ccc}.note{color:#aaa;font-size:13px}
+.total .bar{height:22px;border-radius:11px}img{max-width:100%;max-height:560px;border-radius:8px;margin-top:18px;border:1px solid #333}.cap{color:#888;font-size:13px;margin-top:6px}</style>
+<h1>${esc(plan.title)}</h1><div class=sub>${esc(plan.subtitle || '')} · updated ${new Date().toLocaleTimeString()} · refreshes every ${EVERY / 1000} s</div>
+<div class="row total"><div><b>Overall</b></div><div class=bar><i style="width:${total}%" class="${total === 100 ? 'done' : ''}"></i></div><div class=pct><b>${total}%</b></div><div class=note></div></div>${rows}${pic}`;
+}
+
+(async () => {
+  fs.mkdirSync(OUT, { recursive: true }); fs.mkdirSync(path.join(LIVE, 'frames'), { recursive: true });
+  for (const f of fs.readdirSync(path.join(LIVE, 'frames'))) fs.unlinkSync(path.join(LIVE, 'frames', f));
+  const browser = pw && (await pw.chromium.launch()); const tab = browser && (await browser.newPage({ viewport: { width: 1240, height: 900 } }));
+  const started = new Date().toISOString(), log = [], frames = []; let seq = 0, lastStep = '', opened = false;
+  for (;;) {
+    const steps = plan.steps.map(stepState);
+    const weights = plan.steps.map((s) => s.weight || 1), wsum = weights.reduce((a, b) => a + b, 0);
+    const total = Math.round(steps.reduce((a, s, i) => a + s.pct * weights[i], 0) / wsum);
+    const frame = latestFrame(); if (frame) fs.copyFileSync(frame, path.join(OUT, 'latest' + path.extname(frame)));
+    fs.writeFileSync(path.join(OUT, 'index.tmp'), page(steps, total, frame)); fs.renameSync(path.join(OUT, 'index.tmp'), path.join(OUT, 'index.html'));
+    if (!opened && plan.open !== false) { spawn('open', [path.join(OUT, 'index.html')], { detached: true, stdio: 'ignore' }).unref(); opened = true; }
+
+    if (tab) {
+      await tab.goto('file://' + path.join(OUT, 'index.html')); await tab.waitForTimeout(300);
+      seq += 1; const name = String(seq).padStart(5, '0') + '.jpg';
+      await tab.screenshot({ path: path.join(LIVE, 'frames', name), type: 'jpeg', quality: 80, fullPage: true });
+      fs.copyFileSync(path.join(LIVE, 'frames', name), path.join(LIVE, 'frame.jpg'));
+    }
+    const active = steps.findIndex((s) => s.state === 'active' || s.state === 'pending');
+    frames.push({ s: seq, t: new Date().toISOString(), i: active < 0 ? steps.length - 1 : active });
+    const line = steps.map((s) => `${s.name}: ${s.note}`).join(' · ');
+    if (line !== lastStep) { log.push({ t: new Date().toISOString(), msg: line }); lastStep = line; }
+    const finished = steps.every((s) => s.state === 'done' || s.state === 'failed');
+    const status = {
+      id, title: plan.title, subtitle: plan.subtitle || '', where: plan.where || os.hostname(), writes: plan.writes || 'nothing (a progress board)',
+      state: finished ? (steps.some((s) => s.state === 'failed') ? 'failed' : 'done') : 'running',
+      started_at: started, updated_at: new Date().toISOString(),
+      steps: steps.map((s) => ({ name: `${s.name} (${s.note})`, state: s.state === 'done' ? 'done' : s.state === 'failed' ? 'failed' : s.state === 'active' ? 'active' : 'pending' })),
+      step: `${total}% · ${steps.filter((s) => s.state === 'done').length}/${steps.length} steps done`, log: log.slice(-120), frame_seq: seq, frames,
+    };
+    fs.writeFileSync(path.join(LIVE, 'status.tmp'), JSON.stringify(status)); fs.renameSync(path.join(LIVE, 'status.tmp'), path.join(LIVE, 'status.json'));
+    if (finished) break;
+    await new Promise((r) => setTimeout(r, EVERY));
+  }
+  if (browser) await browser.close();
+  if (!tab) return;
+  const archive = path.join(path.dirname(process.argv[1]), 'livejob-archive');
+  try { execFileSync(fs.existsSync(archive) ? archive : 'livejob-archive', [LIVE], { stdio: 'inherit' }); } catch (e) { console.error('archive failed:', e.message); process.exitCode = 1; }
+})();

@@ -1,0 +1,17 @@
+{
+  "id": "example-suite",
+  "title": "Example: unit tests, build, browser specs",
+  "subtitle": "any long run, read from its own logs",
+  "where": "JL2",
+  "writes": "nothing (a progress board)",
+  "every_s": 5,
+  "frames": ["~/runs/example/shots/*.png"],
+  "steps": [
+    { "name": "Unit tests", "log": "~/runs/example/unit.log", "count": "^PASS ", "fail": "^FAIL ", "total": 400,
+      "done": "^Tests:.*passed", "note": "{n}/{total} suites, {failed} failing" },
+    { "name": "Build", "log": "~/runs/example/chain.log", "done": "build id (\\S+)", "failed": "build rc=[1-9]", "note": "{match}" },
+    { "name": "Browser specs", "log": "~/runs/example/e2e.log", "count": "^\\s+✓", "fail": "^\\s+✘", "total": 36,
+      "done": "^\\s+\\d+ (passed|failed) \\(", "note": "{n} passed, {failed} failed of {total}", "weight": 2 },
+    { "name": "Hand check", "log": "~/runs/example/check.txt", "done": "^PASS", "failed": "^FAIL" }
+  ]
+}
