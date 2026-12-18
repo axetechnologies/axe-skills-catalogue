@@ -1,0 +1,219 @@
+#!/usr/bin/env node
+// livestream: a live point-of-view board of what an agent (or a teammate) is doing, rendered as a terminal-style page
+// and streamed as frames, so it can be watched at axe.onl/jobs/live/ or opened locally.
+//
+//   livestream watch  --name <who> (--transcript <claude-code.jsonl> | --events <events.jsonl>) [--title T]
+//                     [--frames <glob>]... [--publish] [--every 3] [--idle-exit 0]
+//   livestream emit   --events <events.jsonl> --kind <cmd|out|edit|read|tool|say|test|page|status> --title T [--body B] [--path P]
+//   livestream run    --events <events.jsonl> -- <command ...>      (runs it, streams the command and its output)
+//
+// Event (one JSON object per line, any agent can write these): {t, kind, title, body?, path?, ok?}
+// Secrets: every value in ~/.axe/secrets/*.env (8+ chars) and common token shapes are masked before anything is drawn.
+// --publish writes ~/.axe/livejob (the axe.onl live feed) only when no other job there is running.
+// Needs Playwright with its bundled Chromium for frames (PLAYWRIGHT_MODULE=<node_modules>/playwright).
+const fs = require('fs'), path = require('path'), os = require('os'), { spawn, execFileSync } = require('child_process');
+
+const argv = process.argv.slice(2), cmd = argv[0];
+const opt = (k, d) => { const i = argv.indexOf('--' + k); return i > 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : d; };
+const opts = (k) => argv.flatMap((a, i) => (a === '--' + k ? [argv[i + 1]] : []));
+const flag = (k) => argv.includes('--' + k);
+const home = os.homedir(), expand = (p) => p && p.replace(/^~/, home);
+const now = () => new Date().toISOString();
+
+// ---------- redaction ----------
+const secrets = (() => {
+  const vals = new Set(); const dir = path.join(home, '.axe/secrets');
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (!/\.env$/.test(f)) continue;
+      for (const l of fs.readFileSync(path.join(dir, f), 'utf8').split('\n')) {
+        const m = l.match(/^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*['"]?([^'"\s#]+)/); if (m && m[1].length >= 8) vals.add(m[1]);
+      }
+    }
+  } catch {}
+  return [...vals].sort((a, b) => b.length - a.length);
+})();
+const SHAPES = [/\b(sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, /\bgh[pousr]_[A-Za-z0-9]{20,}/g, /\bxox[abpr]-[A-Za-z0-9-]{10,}/g, /\bAKIA[0-9A-Z]{16}\b/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, /(password|passwd|secret|token|api[_-]?key)(["'\s:=]+)[^\s"',]{6,}/gi];
+function redact(s) {
+  let t = String(s ?? '');
+  for (const v of secrets) if (t.includes(v)) t = t.split(v).join('••••');
+  for (const re of SHAPES) t = t.replace(re, (m, a, b) => (b !== undefined && /[:=\s"']/.test(b) ? `${a}${b}••••` : '••••'));
+  return t;
+}
+
+// ---------- event sources ----------
+function emit(file, ev) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.appendFileSync(file, JSON.stringify({ t: now(), ...ev }) + '\n'); }
+
+const head = (s, n = 40) => { const l = String(s ?? '').split('\n'); return l.slice(0, n).join('\n') + (l.length > n ? `\n… ${l.length - n} more lines` : ''); };
+const short = (s, n = 160) => { s = String(s ?? '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+const resultText = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (x.type === 'text' ? x.text : x.type === 'image' ? '[image]' : '')).join('\n') : '');
+
+// Claude Code transcript lines -> events. Tool calls become actions, their results become output.
+function fromTranscript(line, pending) {
+  let j; try { j = JSON.parse(line); } catch { return []; }
+  const out = [], t = j.timestamp || now(), content = j.message?.content;
+  if (!Array.isArray(content)) return out;
+  for (const c of content) {
+    if (j.type === 'assistant' && c.type === 'text' && c.text.trim()) out.push({ t, kind: 'say', title: short(c.text, 300) });
+    if (j.type === 'assistant' && c.type === 'tool_use') {
+      const i = c.input || {}; let ev;
+      if (c.name === 'Bash') ev = { kind: 'cmd', title: i.description || 'command', body: i.command };
+      else if (c.name === 'Edit') ev = { kind: 'edit', title: 'Edit', path: i.file_path, body: diff(i.old_string, i.new_string) };
+      else if (c.name === 'Write') ev = { kind: 'edit', title: 'Write', path: i.file_path, body: head(i.content, 30) };
+      else if (c.name === 'Read') ev = { kind: 'read', title: 'Read', path: i.file_path };
+      else if (c.name === 'Agent') ev = { kind: 'tool', title: `Agent · ${i.description || ''}`, body: short(i.prompt, 400) };
+      else ev = { kind: 'tool', title: c.name.replace(/^mcp__/, '').replace(/__/g, ' · '), body: short(JSON.stringify(i), 300) };
+      pending.set(c.id, ev.kind); out.push({ t, ...ev });
+    }
+    if (j.type === 'user' && c.type === 'tool_result' && pending.has(c.tool_use_id)) {
+      const kind = pending.get(c.tool_use_id); pending.delete(c.tool_use_id);
+      if (kind === 'cmd' || kind === 'tool') out.push({ t, kind: 'out', title: c.is_error ? 'error' : 'output', body: head(resultText(c.content), 24), ok: !c.is_error });
+    }
+  }
+  return out;
+}
+function diff(a, b) {
+  const minus = String(a ?? '').split('\n').slice(0, 14).map((l) => '- ' + l), plus = String(b ?? '').split('\n').slice(0, 14).map((l) => '+ ' + l);
+  return [...minus, ...plus].join('\n');
+}
+
+// Follow a file from its end (or start), calling onLine for each new complete line.
+function follow(file, onLine, fromStart) {
+  let pos = 0, buf = '';
+  try { pos = fromStart ? 0 : fs.statSync(file).size; } catch {}
+  return () => {
+    let size; try { size = fs.statSync(file).size; } catch { return; }
+    if (size < pos) pos = 0; if (size === pos) return;
+    const fd = fs.openSync(file, 'r'), b = Buffer.alloc(size - pos); fs.readSync(fd, b, 0, b.length, pos); fs.closeSync(fd); pos = size;
+    buf += b.toString('utf8'); const lines = buf.split('\n'); buf = lines.pop(); lines.forEach(onLine);
+  };
+}
+
+// ---------- the page ----------
+const esc = (t) => redact(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const GLYPH = { cmd: '$', out: '›', edit: '±', read: '◇', tool: '⚙', say: '“', test: '✓', page: '▣', status: '●' };
+const LABEL = { cmd: 'RUN', out: 'OUT', edit: 'EDIT', read: 'READ', tool: 'TOOL', say: 'SAYS', test: 'TEST', page: 'PAGE', status: 'STATUS' };
+function bodyHtml(ev) {
+  if (!ev.body) return '';
+  if (ev.kind === 'edit') return `<pre class=code>${esc(ev.body).split('\n').map((l) => `<span class="${l.startsWith('+ ') ? 'add' : l.startsWith('- ') ? 'del' : ''}">${l}</span>`).join('\n')}</pre>`;
+  return `<pre class="code ${ev.kind === 'out' && ev.ok === false ? 'err' : ''}">${esc(ev.body)}</pre>`;
+}
+function page(st) {
+  const evs = st.events, last = [...evs].reverse();
+  const focus = last.find((e) => e.kind !== 'out' && e.kind !== 'say') || last[0];
+  const focusOut = focus && evs.slice(evs.indexOf(focus) + 1).find((e) => e.kind === 'out');
+  const said = last.find((e) => e.kind === 'say');
+  const counts = evs.reduce((a, e) => ((a[e.kind] = (a[e.kind] || 0) + 1), a), {});
+  const feed = last.filter((e) => e.kind !== 'out').slice(0, 16).map((e) => `<div class="ev ${e.kind}"><span class=g>${GLYPH[e.kind] || '·'}</span><span class=k>${LABEL[e.kind] || e.kind}</span><span class=tt>${esc(short(e.path ? `${e.title} ${e.path.replace(home, '~')}` : e.title, 120))}</span><span class=tm>${new Date(e.t).toLocaleTimeString('en-GB')}</span></div>`).join('');
+  const shot = st.frame ? `<div class=shot><div class=ph>LIVE VIEW · ${esc(path.basename(st.frame))}</div><img src="latest${path.extname(st.frame)}?${Date.now()}"></div>` : '';
+  const focusHtml = focus ? `<div class=ph>${LABEL[focus.kind] || focus.kind}${focus.path ? ` · <span class=pth>${esc(focus.path.replace(home, '~'))}</span>` : ''}</div><div class=ft>${GLYPH[focus.kind] || ''} ${esc(focus.title)}</div>${bodyHtml(focus)}${focusOut ? bodyHtml(focusOut) : ''}` : '<div class=ft>Waiting for the first action…</div>';
+  const idle = evs.length ? Math.round((Date.now() - new Date(evs[evs.length - 1].t)) / 1000) : 0;
+  return `<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=${st.every}><title>● ${esc(st.name)} · live</title>
+<style>
+:root{--bg:#0b0d10;--panel:#12161b;--line:#222a33;--ink:#d7dde4;--dim:#7d8894;--acc:#ff6a3d;--ok:#3fb950;--bad:#e5534b;--add:#1f3d29;--del:#43201f}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 "SF Mono",Menlo,ui-monospace,monospace;width:1240px}
+.top{display:flex;align-items:center;gap:14px;padding:14px 20px;border-bottom:1px solid var(--line);background:#0e1115}
+.live{background:var(--acc);color:#111;font-weight:700;padding:2px 9px;border-radius:3px;letter-spacing:.08em}.live.idle{background:#3a434d;color:#cdd5dd}
+.who{font-size:16px;font-weight:700}.title{color:var(--dim);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.clock{color:var(--dim)}
+.grid{display:grid;grid-template-columns:760px 1fr;gap:0;min-height:780px}.main{padding:18px 20px;border-right:1px solid var(--line)}.side{padding:14px 16px}
+.ph{color:var(--dim);font-size:11px;letter-spacing:.08em;text-transform:uppercase;margin:4px 0 6px}.ft{font-size:15px;font-weight:600;margin-bottom:10px;word-break:break-word}
+pre.code{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin:0 0 12px;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:hidden}
+pre.err{border-color:var(--bad)}.add{background:var(--add);display:inline-block;width:100%}.del{background:var(--del);display:inline-block;width:100%}
+.think{border-left:3px solid var(--acc);padding:6px 10px;color:#e8ecf0;background:#151a20;margin:0 0 14px;border-radius:0 6px 6px 0}
+.ev{display:grid;grid-template-columns:16px 46px 1fr 62px;gap:6px;padding:5px 0;border-bottom:1px solid #161c22;align-items:baseline}
+.g{color:var(--acc)}.k{color:var(--dim);font-size:11px}.tt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tm{color:var(--dim);font-size:11px;text-align:right}
+.ev.edit .g{color:#58a6ff}.ev.read .g{color:#a5a5ff}.ev.tool .g{color:#d29922}.ev.say .g{color:#8b949e}
+.shot img{width:100%;border-radius:6px;border:1px solid var(--line)}.bar{display:flex;gap:18px;padding:8px 20px;border-top:1px solid var(--line);color:var(--dim);background:#0e1115}
+.bar b{color:var(--ink)}.pth{text-transform:none;letter-spacing:0}
+</style>
+<div class=top><span class="live ${idle > 120 ? 'idle' : ''}">${idle > 120 ? 'IDLE' : 'LIVE'}</span><span class=who>${esc(st.name)}</span><span class=title>${esc(st.title)}</span><span class=clock>${new Date().toLocaleTimeString('en-GB')}</span></div>
+<div class=grid><div class=main>${said ? `<div class=ph>THINKING ALOUD</div><div class=think>${esc(said.title)}</div>` : ''}<div class=ph>NOW</div>${focusHtml}${shot}</div>
+<div class=side><div class=ph>RECENT</div>${feed || '<div class=k>nothing yet</div>'}</div></div>
+<div class=bar><span><b>${counts.cmd || 0}</b> commands</span><span><b>${counts.edit || 0}</b> edits</span><span><b>${counts.read || 0}</b> reads</span><span><b>${counts.tool || 0}</b> tools</span><span><b>${evs.filter((e) => e.kind === 'out' && e.ok === false).length}</b> errors</span><span style="flex:1"></span><span>since ${new Date(st.started).toLocaleTimeString('en-GB')}</span></div>`;
+}
+
+function latestFrame(globs) {
+  const files = globs.flatMap((g) => {
+    g = expand(g); const dir = path.dirname(g), re = new RegExp('^' + path.basename(g).replace(/\./g, '\\.').replace(/\*/g, '.*') + '$');
+    try { return fs.readdirSync(dir).filter((f) => re.test(f)).map((f) => path.join(dir, f)); } catch { return []; }
+  });
+  return files.sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs).pop() || null;
+}
+
+// ---------- commands ----------
+async function watch() {
+  const name = opt('name', os.userInfo().username), title = opt('title', ''), every = Number(opt('every', 3));
+  const transcript = expand(opt('transcript')), events = expand(opt('events')), frames = opts('frames');
+  if (!transcript && !events) throw new Error('give --transcript or --events');
+  const OUT = expand(opt('out', process.env.LIVESTREAM_DIR ? path.join(process.env.LIVESTREAM_DIR, name) : `~/.axe/livestream/${name}`)), LIVE = expand(process.env.LIVEJOB_DIR || '~/.axe/livejob'), publish = flag('publish');
+  fs.mkdirSync(OUT, { recursive: true });
+  const st = { name, title, every, started: now(), events: [], frame: null };
+  const pending = new Map();
+  const tick = follow(transcript || events, (line) => {
+    const evs = transcript ? fromTranscript(line, pending) : (() => { try { return [JSON.parse(line)]; } catch { return []; } })();
+    st.events.push(...evs); if (st.events.length > 400) st.events.splice(0, st.events.length - 400);
+  }, flag('from-start'));
+  let pw = null; try { pw = require(process.env.PLAYWRIGHT_MODULE || 'playwright'); } catch { if (publish) console.error('livestream: Playwright not found (set PLAYWRIGHT_MODULE); local page only, not published'); }
+  const browser = pw && (await pw.chromium.launch()); const tab = browser && (await browser.newPage({ viewport: { width: 1240, height: 860 } }));
+  const id = `livestream-${name}-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}`;
+  let seq = 0, lastCount = -1, opened = false, published = false, idleSince = Date.now();
+  const idleExit = Number(opt('idle-exit', 0)) * 1000;
+  const stop = async () => {
+    if (browser) await browser.close();
+    if (published) {
+      const s = JSON.parse(fs.readFileSync(path.join(LIVE, 'status.json'), 'utf8')); s.state = 'done'; fs.writeFileSync(path.join(LIVE, 'status.json'), JSON.stringify(s));
+      try { execFileSync(path.join(path.dirname(process.argv[1]), 'livejob-archive'), [LIVE], { stdio: 'inherit' }); } catch {}
+    }
+    process.exit(0);
+  };
+  process.on('SIGINT', stop); process.on('SIGTERM', stop);
+  for (;;) {
+    tick();
+    // What the agent is looking at: the last image it read, unless a --frames source has something newer.
+    const seen = [...st.events].reverse().find((e) => e.kind === 'read' && /\.(png|jpe?g|webp|gif)$/i.test(e.path || '') && fs.existsSync(e.path));
+    const fromGlobs = latestFrame(frames);
+    st.frame = seen && (!fromGlobs || fs.statSync(seen.path).mtimeMs > fs.statSync(fromGlobs).mtimeMs) ? seen.path : fromGlobs;
+    if (st.frame) fs.copyFileSync(st.frame, path.join(OUT, 'latest' + path.extname(st.frame)));
+    const changed = st.events.length !== lastCount || st.frame;
+    if (st.events.length !== lastCount) idleSince = Date.now();
+    lastCount = st.events.length;
+    fs.writeFileSync(path.join(OUT, 'index.tmp'), page(st)); fs.renameSync(path.join(OUT, 'index.tmp'), path.join(OUT, 'index.html'));
+    if (!opened && !flag('no-open')) { spawn('open', [path.join(OUT, 'index.html')], { detached: true, stdio: 'ignore' }).unref(); opened = true; }
+    if (publish && tab && changed) {
+      let free = true; try { const s = JSON.parse(fs.readFileSync(path.join(LIVE, 'status.json'), 'utf8')); free = s.state !== 'running' || s.id === id; } catch {}
+      if (free) {
+        if (!published) { fs.mkdirSync(path.join(LIVE, 'frames'), { recursive: true }); for (const f of fs.readdirSync(path.join(LIVE, 'frames'))) fs.unlinkSync(path.join(LIVE, 'frames', f)); published = true; st.frames = []; }
+        await tab.goto('file://' + path.join(OUT, 'index.html')); await tab.waitForTimeout(250);
+        seq += 1; const f = String(seq).padStart(5, '0') + '.jpg';
+        await tab.screenshot({ path: path.join(LIVE, 'frames', f), type: 'jpeg', quality: 80 });
+        fs.copyFileSync(path.join(LIVE, 'frames', f), path.join(LIVE, 'frame.jpg'));
+        st.frames.push({ s: seq, t: now(), i: 0 });
+        const lastAct = [...st.events].reverse().find((e) => e.kind !== 'out');
+        const status = { id, title: `${name} · live`, subtitle: title, where: os.hostname(), writes: 'whatever the agent does; this board only watches',
+          state: 'running', started_at: st.started, updated_at: now(), steps: [{ name: 'Watching', state: 'active' }],
+          step: lastAct ? short(redact(lastAct.title), 140) : 'waiting', log: st.events.filter((e) => e.kind !== 'out').slice(-120).map((e) => ({ t: e.t, msg: short(redact(e.title), 200) })),
+          frame_seq: seq, frames: st.frames.slice(-600) };
+        fs.writeFileSync(path.join(LIVE, 'status.tmp'), JSON.stringify(status)); fs.renameSync(path.join(LIVE, 'status.tmp'), path.join(LIVE, 'status.json'));
+      }
+    }
+    if (idleExit && Date.now() - idleSince > idleExit) await stop();
+    await new Promise((r) => setTimeout(r, every * 1000));
+  }
+}
+
+function run() {
+  const events = expand(opt('events')), i = argv.indexOf('--'); if (!events || i < 0) throw new Error('livestream run --events <file> -- <command>');
+  const c = argv.slice(i + 1); emit(events, { kind: 'cmd', title: c.join(' ').slice(0, 200), body: c.join(' ') });
+  const p = spawn(c[0], c.slice(1), { stdio: ['inherit', 'pipe', 'pipe'] }); let buf = '', last = Date.now();
+  const flush = (force) => { if (buf && (force || Date.now() - last > 2000)) { emit(events, { kind: 'out', title: 'output', body: head(buf, 40), ok: true }); buf = ''; last = Date.now(); } };
+  for (const s of [p.stdout, p.stderr]) s.on('data', (d) => { process.stdout.write(d); buf += d; flush(); });
+  p.on('close', (code) => { flush(true); emit(events, { kind: 'status', title: `exit ${code}`, ok: code === 0 }); process.exit(code ?? 1); });
+}
+
+(async () => {
+  if (cmd === 'watch') return watch();
+  if (cmd === 'emit') return emit(expand(opt('events')), { kind: opt('kind', 'say'), title: opt('title', ''), body: opt('body'), path: opt('path') });
+  if (cmd === 'run') return run();
+  console.error('usage: livestream watch|emit|run (see the header of this file)'); process.exit(2);
+})().catch((e) => { console.error(e.message); process.exit(1); });

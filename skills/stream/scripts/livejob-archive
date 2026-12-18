@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""livejob-archive  Save the finished job in ~/.axe/livejob into archive/<id>/ (status + frames) and add it to
+archive/index.json, newest first. Safe to call twice: a job already in the index is updated, not duplicated."""
+import json, os, shutil
+import sys
+L = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.environ.get("LIVEJOB_DIR", "~/.axe/livejob")); A = os.path.join(L, "archive"); os.makedirs(A, exist_ok=True)
+st = json.load(open(os.path.join(L, "status.json")))
+if st.get("state") == "running":
+    raise SystemExit("job still running; not archived")
+jid = st["id"]; d = os.path.join(A, jid); os.makedirs(d, exist_ok=True)
+if os.path.isdir(os.path.join(L, "frames")):
+    shutil.copytree(os.path.join(L, "frames"), os.path.join(d, "frames"), dirs_exist_ok=True)
+if os.path.exists(os.path.join(L, "frame.jpg")):
+    shutil.copyfile(os.path.join(L, "frame.jpg"), os.path.join(d, "frame.jpg"))
+json.dump(st, open(os.path.join(d, "status.json"), "w"))
+ip = os.path.join(A, "index.json")
+idx = json.load(open(ip)) if os.path.exists(ip) else []
+steps = st.get("steps", [])
+row = {"id": jid, "title": st.get("title"), "subtitle": st.get("subtitle"), "state": st.get("state"),
+       "started_at": st.get("started_at"), "ended_at": st.get("updated_at"),
+       "steps_done": sum(1 for s in steps if s.get("state") == "done"), "steps": len(steps),
+       "frames": len(st.get("frames") or []) or (1 if os.path.exists(os.path.join(d, "frame.jpg")) else 0),
+       "errors": st.get("errors"), "report": st.get("report"), "summary": (st.get("log") or [{}])[-1].get("msg")}
+idx = [r for r in idx if r["id"] != jid]; idx.insert(0, row)
+idx.sort(key=lambda r: r.get("started_at") or "", reverse=True)
+tmp = ip + ".tmp"; json.dump(idx, open(tmp, "w"), indent=1); os.replace(tmp, ip)
+print(f"archived {jid}: {row['frames']} frames, {row['steps_done']}/{row['steps']} steps")
