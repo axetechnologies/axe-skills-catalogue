@@ -73,6 +73,20 @@ livestream watch --name agent --title "what I'm working on" --transcript ~/.clau
   site's live viewer, but only when no other job there is running, so it never clobbers a board someone is watching.
 - An image the agent reads (a screenshot it is checking) becomes the live view: you see what it sees.
 
+## Recording and replay (small on purpose)
+
+Every run is kept and listed (on axe.onl: /jobs/ → All runs), and each opens as a replay. Space stays small:
+
+- **Frames only on change.** A frame is captured only when the picture changes (bars, notes, the live view, a new
+  action). A board that sits still for an hour costs nothing.
+- **Keyframes in the archive.** `scripts/livejob-archive` keeps the full record (`status.json`: every log line,
+  step and time, a few KB) and at most 120 frames (`LIVEJOB_KEEP_FRAMES`): first, last, every step change, then
+  evenly spread. Kept frames are re-encoded as JPEG q62, ≤1280 px wide (Pillow; copied as-is without it). The
+  replay plays them at their real times. A long run lands at roughly 5-12 MB instead of 150.
+- **Every livestream records**, published or not, and archives itself when it stops (`--idle-exit` or a kill).
+- **Older runs:** `scripts/livejob-archive --compact` shows what thinning the existing archive would save;
+  `--compact --apply` does it (runs that list no frames are left alone).
+
 ## Rules
 
 - **Secrets never reach a frame.** Every value in `~/.axe/secrets/*.env` (8+ characters) and common token shapes

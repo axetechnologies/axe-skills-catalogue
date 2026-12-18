@@ -157,13 +157,28 @@ async function watch() {
   let pw = null; try { pw = require(process.env.PLAYWRIGHT_MODULE || 'playwright'); } catch { if (publish) console.error('livestream: Playwright not found (set PLAYWRIGHT_MODULE); local page only, not published'); }
   const browser = pw && (await pw.chromium.launch()); const tab = browser && (await browser.newPage({ viewport: { width: 1240, height: 860 } }));
   const id = `livestream-${name}-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}`;
-  let seq = 0, lastCount = -1, opened = false, published = false, idleSince = Date.now();
+  let seq = 0, lastCount = -1, lastSig = '', opened = false, published = false, idleSince = Date.now();
   const idleExit = Number(opt('idle-exit', 0)) * 1000;
+  // Every run is recorded in OUT (status.json + frames, captured only when the picture changes) and archived when
+  // it stops, so it shows under the site's All runs. --publish mirrors it into the shared live slot when that is free.
+  fs.mkdirSync(path.join(OUT, 'frames'), { recursive: true });
+  for (const f of fs.readdirSync(path.join(OUT, 'frames'))) fs.unlinkSync(path.join(OUT, 'frames', f));
+  st.frames = []; const pubFrames = [];
+  const statusOf = (state, frameList) => {
+    const lastAct = [...st.events].reverse().find((e) => e.kind !== 'out');
+    return { id, title: `${name} · live`, subtitle: title, where: os.hostname(), writes: 'whatever the agent does; this board only watches',
+      state, started_at: st.started, updated_at: now(), steps: [{ name: 'Watching', state: state === 'running' ? 'active' : 'done' }],
+      step: lastAct ? short(redact(lastAct.title), 140) : 'waiting',
+      log: st.events.filter((e) => e.kind !== 'out').slice(-2000).map((e) => ({ t: e.t, msg: short(redact(e.title), 200) })),
+      frame_seq: seq, frames: frameList };
+  };
+  const writeJson = (dir, obj) => { fs.writeFileSync(path.join(dir, 'status.tmp'), JSON.stringify(obj)); fs.renameSync(path.join(dir, 'status.tmp'), path.join(dir, 'status.json')); };
   const stop = async () => {
     if (browser) await browser.close();
-    if (published) {
-      const s = JSON.parse(fs.readFileSync(path.join(LIVE, 'status.json'), 'utf8')); s.state = 'done'; fs.writeFileSync(path.join(LIVE, 'status.json'), JSON.stringify(s));
-      try { execFileSync(path.join(path.dirname(process.argv[1]), 'livejob-archive'), [LIVE], { stdio: 'inherit' }); } catch {}
+    writeJson(OUT, statusOf('done', st.frames));
+    if (published) { try { const s = JSON.parse(fs.readFileSync(path.join(LIVE, 'status.json'), 'utf8')); if (s.id === id) { s.state = 'done'; writeJson(LIVE, s); } } catch {} }
+    if (st.events.length) {
+      try { execFileSync(path.join(path.dirname(process.argv[1]), 'livejob-archive'), [OUT], { stdio: 'inherit', env: { ...process.env, LIVEJOB_DIR: LIVE } }); } catch {}
     }
     process.exit(0);
   };
@@ -175,26 +190,26 @@ async function watch() {
     const fromGlobs = latestFrame(frames);
     st.frame = seen && (!fromGlobs || fs.statSync(seen.path).mtimeMs > fs.statSync(fromGlobs).mtimeMs) ? seen.path : fromGlobs;
     if (st.frame) fs.copyFileSync(st.frame, path.join(OUT, 'latest' + path.extname(st.frame)));
-    const changed = st.events.length !== lastCount || st.frame;
     if (st.events.length !== lastCount) idleSince = Date.now();
     lastCount = st.events.length;
     fs.writeFileSync(path.join(OUT, 'index.tmp'), page(st)); fs.renameSync(path.join(OUT, 'index.tmp'), path.join(OUT, 'index.html'));
     if (!opened && !flag('no-open')) { spawn('open', [path.join(OUT, 'index.html')], { detached: true, stdio: 'ignore' }).unref(); opened = true; }
-    if (publish && tab && changed) {
-      let free = true; try { const s = JSON.parse(fs.readFileSync(path.join(LIVE, 'status.json'), 'utf8')); free = s.state !== 'running' || s.id === id; } catch {}
-      if (free) {
-        if (!published) { fs.mkdirSync(path.join(LIVE, 'frames'), { recursive: true }); for (const f of fs.readdirSync(path.join(LIVE, 'frames'))) fs.unlinkSync(path.join(LIVE, 'frames', f)); published = true; st.frames = []; }
-        await tab.goto('file://' + path.join(OUT, 'index.html')); await tab.waitForTimeout(250);
-        seq += 1; const f = String(seq).padStart(5, '0') + '.jpg';
-        await tab.screenshot({ path: path.join(LIVE, 'frames', f), type: 'jpeg', quality: 80 });
-        fs.copyFileSync(path.join(LIVE, 'frames', f), path.join(LIVE, 'frame.jpg'));
-        st.frames.push({ s: seq, t: now(), i: 0 });
-        const lastAct = [...st.events].reverse().find((e) => e.kind !== 'out');
-        const status = { id, title: `${name} · live`, subtitle: title, where: os.hostname(), writes: 'whatever the agent does; this board only watches',
-          state: 'running', started_at: st.started, updated_at: now(), steps: [{ name: 'Watching', state: 'active' }],
-          step: lastAct ? short(redact(lastAct.title), 140) : 'waiting', log: st.events.filter((e) => e.kind !== 'out').slice(-120).map((e) => ({ t: e.t, msg: short(redact(e.title), 200) })),
-          frame_seq: seq, frames: st.frames.slice(-600) };
-        fs.writeFileSync(path.join(LIVE, 'status.tmp'), JSON.stringify(status)); fs.renameSync(path.join(LIVE, 'status.tmp'), path.join(LIVE, 'status.json'));
+    const sig = st.events.length + '|' + (st.frame ? st.frame + fs.statSync(st.frame).mtimeMs : '');
+    if (tab && sig !== lastSig) {
+      lastSig = sig;
+      await tab.goto('file://' + path.join(OUT, 'index.html')); await tab.waitForTimeout(250);
+      seq += 1; const f = String(seq).padStart(5, '0') + '.jpg';
+      await tab.screenshot({ path: path.join(OUT, 'frames', f), type: 'jpeg', quality: 70 });
+      st.frames.push({ s: seq, t: now(), i: 0 });
+      writeJson(OUT, statusOf('running', st.frames));
+      if (publish) {
+        let free = true; try { const s = JSON.parse(fs.readFileSync(path.join(LIVE, 'status.json'), 'utf8')); free = s.state !== 'running' || s.id === id; } catch {}
+        if (free) {
+          if (!published) { fs.mkdirSync(path.join(LIVE, 'frames'), { recursive: true }); for (const x of fs.readdirSync(path.join(LIVE, 'frames'))) fs.unlinkSync(path.join(LIVE, 'frames', x)); published = true; }
+          fs.copyFileSync(path.join(OUT, 'frames', f), path.join(LIVE, 'frames', f)); fs.copyFileSync(path.join(OUT, 'frames', f), path.join(LIVE, 'frame.jpg'));
+          pubFrames.push(st.frames[st.frames.length - 1]);
+          writeJson(LIVE, statusOf('running', pubFrames.slice(-600)));
+        }
       }
     }
     if (idleExit && Date.now() - idleSince > idleExit) await stop();

@@ -1,27 +1,144 @@
 #!/usr/bin/env python3
-"""livejob-archive  Save the finished job in ~/.axe/livejob into archive/<id>/ (status + frames) and add it to
-archive/index.json, newest first. Safe to call twice: a job already in the index is updated, not duplicated."""
-import json, os, shutil
-import sys
-L = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.environ.get("LIVEJOB_DIR", "~/.axe/livejob")); A = os.path.join(L, "archive"); os.makedirs(A, exist_ok=True)
-st = json.load(open(os.path.join(L, "status.json")))
-if st.get("state") == "running":
-    raise SystemExit("job still running; not archived")
-jid = st["id"]; d = os.path.join(A, jid); os.makedirs(d, exist_ok=True)
-if os.path.isdir(os.path.join(L, "frames")):
-    shutil.copytree(os.path.join(L, "frames"), os.path.join(d, "frames"), dirs_exist_ok=True)
-if os.path.exists(os.path.join(L, "frame.jpg")):
-    shutil.copyfile(os.path.join(L, "frame.jpg"), os.path.join(d, "frame.jpg"))
-json.dump(st, open(os.path.join(d, "status.json"), "w"))
-ip = os.path.join(A, "index.json")
-idx = json.load(open(ip)) if os.path.exists(ip) else []
-steps = st.get("steps", [])
-row = {"id": jid, "title": st.get("title"), "subtitle": st.get("subtitle"), "state": st.get("state"),
-       "started_at": st.get("started_at"), "ended_at": st.get("updated_at"),
-       "steps_done": sum(1 for s in steps if s.get("state") == "done"), "steps": len(steps),
-       "frames": len(st.get("frames") or []) or (1 if os.path.exists(os.path.join(d, "frame.jpg")) else 0),
-       "errors": st.get("errors"), "report": st.get("report"), "summary": (st.get("log") or [{}])[-1].get("msg")}
-idx = [r for r in idx if r["id"] != jid]; idx.insert(0, row)
-idx.sort(key=lambda r: r.get("started_at") or "", reverse=True)
-tmp = ip + ".tmp"; json.dump(idx, open(tmp, "w"), indent=1); os.replace(tmp, ip)
-print(f"archived {jid}: {row['frames']} frames, {row['steps_done']}/{row['steps']} steps")
+"""livejob-archive: save a finished job into <LIVEJOB_DIR>/archive/<id>/ and the run index, keeping it small.
+
+  livejob-archive [job_dir]            archive the job in job_dir (default LIVEJOB_DIR, ~/.axe/livejob)
+  livejob-archive --compact [--apply]  thin every archived run the same way (dry run unless --apply)
+
+What is kept: status.json in full (the record: every log line, every step, timings) and at most KEEP frames
+(LIVEJOB_KEEP_FRAMES, default 120): the first, the last, every frame where the step changes, then frames spread
+evenly over the rest. Kept frames are re-encoded as JPEG quality 62, at most 1280 px wide, when Pillow is
+installed (otherwise copied as they are). The replay plays the kept frames at their real times.
+Safe to run twice: a job already in the index is updated, not duplicated."""
+import json, os, shutil, sys
+
+LIVE = os.path.expanduser(os.environ.get("LIVEJOB_DIR", "~/.axe/livejob"))
+ARCHIVE = os.path.join(LIVE, "archive")
+KEEP = int(os.environ.get("LIVEJOB_KEEP_FRAMES", "120"))
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+
+def pick(frames):
+    """Indexes of the frames to keep: first, last, step changes, then evenly spaced up to KEEP."""
+    n = len(frames)
+    if n <= KEEP:
+        return list(range(n))
+    keep = {0, n - 1} | {k for k in range(1, n) if frames[k].get("i") != frames[k - 1].get("i")}
+    room = KEEP - len(keep)
+    if room > 0:
+        step = n / (room + 1)
+        keep |= {min(n - 1, round(step * (j + 1))) for j in range(room)}
+    keep = sorted(keep)
+    if len(keep) > KEEP:  # more step changes than room: spread the picks over them, ends included
+        step = (len(keep) - 1) / (KEEP - 1)
+        keep = sorted({keep[round(j * step)] for j in range(KEEP)} | {0, n - 1})
+    return keep
+
+
+def store(src, dst):
+    if Image is None:
+        shutil.copyfile(src, dst)
+        return
+    with Image.open(src) as im:
+        im = im.convert("RGB")
+        if im.width > 1280:
+            im = im.resize((1280, round(im.height * 1280 / im.width)))
+        im.save(dst, "JPEG", quality=62, optimize=True)
+
+
+def frame_name(f):
+    return f"{int(f['s']):05d}.jpg"
+
+
+def archive(job_dir):
+    st = json.load(open(os.path.join(job_dir, "status.json")))
+    if st.get("state") == "running":
+        raise SystemExit("job still running; not archived")
+    jid = st["id"]
+    d = os.path.join(ARCHIVE, jid)
+    os.makedirs(os.path.join(d, "frames"), exist_ok=True)
+    frames = [f for f in (st.get("frames") or []) if os.path.exists(os.path.join(job_dir, "frames", frame_name(f)))]
+    kept = [frames[k] for k in pick(frames)]
+    for f in kept:
+        out = os.path.join(d, "frames", frame_name(f))
+        if not os.path.exists(out):
+            store(os.path.join(job_dir, "frames", frame_name(f)), out)
+    if os.path.exists(os.path.join(job_dir, "frame.jpg")):
+        store(os.path.join(job_dir, "frame.jpg"), os.path.join(d, "frame.jpg"))
+    st["frames_total"] = st.get("frames_total") or len(st.get("frames") or [])
+    st["frames"] = kept
+    json.dump(st, open(os.path.join(d, "status.json"), "w"))
+    index(st, d)
+    print(f"archived {jid}: kept {len(kept)} of {st['frames_total']} frames, {size(d) / 1e6:.1f} MB")
+
+
+def index(st, d):
+    ip = os.path.join(ARCHIVE, "index.json")
+    idx = json.load(open(ip)) if os.path.exists(ip) else []
+    steps = st.get("steps", [])
+    row = {"id": st["id"], "title": st.get("title"), "subtitle": st.get("subtitle"), "state": st.get("state"),
+           "started_at": st.get("started_at"), "ended_at": st.get("updated_at"),
+           "steps_done": sum(1 for s in steps if s.get("state") == "done"), "steps": len(steps),
+           "frames": len(st.get("frames") or []) or (1 if os.path.exists(os.path.join(d, "frame.jpg")) else 0),
+           "errors": st.get("errors"), "report": st.get("report"), "summary": (st.get("log") or [{}])[-1].get("msg")}
+    idx = [r for r in idx if r["id"] != st["id"]]
+    idx.insert(0, row)
+    idx.sort(key=lambda r: r.get("started_at") or "", reverse=True)
+    tmp = ip + ".tmp"
+    json.dump(idx, open(tmp, "w"), indent=1)
+    os.replace(tmp, ip)
+
+
+def size(d):
+    return sum(os.path.getsize(os.path.join(p, f)) for p, _, fs in os.walk(d) for f in fs)
+
+
+def compact(apply):
+    before = after = 0
+    for jid in sorted(os.listdir(ARCHIVE)):
+        d = os.path.join(ARCHIVE, jid)
+        sp = os.path.join(d, "status.json")
+        if not os.path.isfile(sp):
+            continue
+        st = json.load(open(sp))
+        fd = os.path.join(d, "frames")
+        on_disk = sorted(os.listdir(fd)) if os.path.isdir(fd) else []
+        listed = [f for f in (st.get("frames") or []) if frame_name(f) in on_disk]
+        if on_disk and not listed:  # an older run that lists no frames: leave it as it is
+            print(f"{jid}: {len(on_disk)} frames not listed in status.json, left as is")
+            continue
+        kept = [listed[k] for k in pick(listed)]
+        keep_names = {frame_name(f) for f in kept}
+        b = size(d)
+        drop = [n for n in on_disk if n not in keep_names]
+        # estimate: kept frames re-encoded at ~35% of their size when Pillow can, unchanged otherwise
+        est = b - sum(os.path.getsize(os.path.join(fd, n)) for n in drop)
+        est -= sum(os.path.getsize(os.path.join(fd, n)) for n in keep_names if n in on_disk) * (0.65 if Image else 0)
+        before += b
+        if apply:
+            for n in drop:
+                os.remove(os.path.join(fd, n))
+            for n in keep_names:
+                p = os.path.join(fd, n)
+                if os.path.exists(p):
+                    store(p, p + ".tmp")
+                    os.replace(p + ".tmp", p)
+            st["frames_total"] = st.get("frames_total") or len(st.get("frames") or [])
+            st["frames"] = kept
+            json.dump(st, open(sp, "w"))
+            index(st, d)
+            a = size(d)
+        else:
+            a = est
+        after += a
+        print(f"{jid}: {len(on_disk)} frames {b / 1e6:.1f} MB -> keep {len(kept)} {a / 1e6:.1f} MB{'' if apply else ' (estimate)'}")
+    print(f"total {before / 1e6:.0f} MB -> {after / 1e6:.0f} MB{'' if apply else ' (dry run; add --apply)'}")
+
+
+if __name__ == "__main__":
+    if "--compact" in sys.argv:
+        compact("--apply" in sys.argv)
+    else:
+        archive(os.path.expanduser(sys.argv[1]) if len(sys.argv) > 1 else LIVE)

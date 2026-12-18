@@ -62,7 +62,7 @@ function page(steps, total, frame) {
   fs.mkdirSync(OUT, { recursive: true }); fs.mkdirSync(path.join(LIVE, 'frames'), { recursive: true });
   for (const f of fs.readdirSync(path.join(LIVE, 'frames'))) fs.unlinkSync(path.join(LIVE, 'frames', f));
   const browser = pw && (await pw.chromium.launch()); const tab = browser && (await browser.newPage({ viewport: { width: 1240, height: 900 } }));
-  const started = new Date().toISOString(), log = [], frames = []; let seq = 0, lastStep = '', opened = false;
+  const started = new Date().toISOString(), log = [], frames = []; let seq = 0, lastStep = '', lastSig = '', opened = false;
   for (;;) {
     const steps = plan.steps.map(stepState);
     const weights = plan.steps.map((s) => s.weight || 1), wsum = weights.reduce((a, b) => a + b, 0);
@@ -71,14 +71,17 @@ function page(steps, total, frame) {
     fs.writeFileSync(path.join(OUT, 'index.tmp'), page(steps, total, frame)); fs.renameSync(path.join(OUT, 'index.tmp'), path.join(OUT, 'index.html'));
     if (!opened && plan.open !== false) { spawn('open', [path.join(OUT, 'index.html')], { detached: true, stdio: 'ignore' }).unref(); opened = true; }
 
-    if (tab) {
+    // A frame only when the picture changes: the bars, the notes or the live view. Identical ticks cost nothing.
+    const sig = JSON.stringify(steps.map((x) => [x.pct, x.state, x.note])) + (frame ? frame + fs.statSync(frame).mtimeMs : '');
+    const active = steps.findIndex((s) => s.state === 'active' || s.state === 'pending');
+    if (tab && sig !== lastSig) {
+      lastSig = sig;
       await tab.goto('file://' + path.join(OUT, 'index.html')); await tab.waitForTimeout(300);
       seq += 1; const name = String(seq).padStart(5, '0') + '.jpg';
-      await tab.screenshot({ path: path.join(LIVE, 'frames', name), type: 'jpeg', quality: 80, fullPage: true });
+      await tab.screenshot({ path: path.join(LIVE, 'frames', name), type: 'jpeg', quality: 70, fullPage: true });
       fs.copyFileSync(path.join(LIVE, 'frames', name), path.join(LIVE, 'frame.jpg'));
+      frames.push({ s: seq, t: new Date().toISOString(), i: active < 0 ? steps.length - 1 : active });
     }
-    const active = steps.findIndex((s) => s.state === 'active' || s.state === 'pending');
-    frames.push({ s: seq, t: new Date().toISOString(), i: active < 0 ? steps.length - 1 : active });
     const line = steps.map((s) => `${s.name}: ${s.note}`).join(' · ');
     if (line !== lastStep) { log.push({ t: new Date().toISOString(), msg: line }); lastStep = line; }
     const finished = steps.every((s) => s.state === 'done' || s.state === 'failed');
@@ -96,5 +99,5 @@ function page(steps, total, frame) {
   if (browser) await browser.close();
   if (!tab) return;
   const archive = path.join(path.dirname(process.argv[1]), 'livejob-archive');
-  try { execFileSync(fs.existsSync(archive) ? archive : 'livejob-archive', [LIVE], { stdio: 'inherit' }); } catch (e) { console.error('archive failed:', e.message); process.exitCode = 1; }
+  try { execFileSync(fs.existsSync(archive) ? archive : 'livejob-archive', [LIVE], { stdio: 'inherit', env: { ...process.env, LIVEJOB_DIR: LIVE } }); } catch (e) { console.error('archive failed:', e.message); process.exitCode = 1; }
 })();
